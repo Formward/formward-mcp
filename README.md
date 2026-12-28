@@ -1,27 +1,27 @@
 # @formward/mcp
 
-Formward as an MCP server for your coding agent. Pair once from the Formward dashboard, then let Claude Code, Codex, Cursor or any other MCP client create forms, fetch the paste-ready snippet, add webhooks and confirm a test submission against your workspace.
+Formward as an MCP server for your coding agent. Pair once from the Formward dashboard, then let Claude Code, Codex, Cursor or any other MCP client create forms, fetch the paste-ready snippet and confirm a test submission against your workspace.
 
 [Formward](https://formward.eu) is a form backend hosted in the EU (Sweden). This package talks to it over HTTPS with a key that is pinned to one workspace and can never read what your visitors submitted.
 
 ## Pairing
 
 1. In Formward, open **Dashboard > Connected agents** and create a pairing code. Codes are single use and expire after 10 minutes.
-2. In your project, run:
+2. Copy the full command from the dashboard. It includes a profile and workspace ID. For example, with a sample code and workspace:
 
 ```sh
-npx @formward/mcp pair ABCD-EFGH
+npx -y @formward/mcp@0.1.2 pair ABCD-EFGH --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
 ```
 
-3. Approve the claim in the dashboard. The CLI stores the key for your user (never printed) and shows how to register the server:
+3. Approve the claim in the dashboard. The CLI saves the key and prints setup commands for the paired workspace. Copy the command for your client, keeping the API origin, profile and workspace ID together.
 
 ```sh
-claude mcp add formward -- npx -y @formward/mcp      # Claude Code
-codex mcp add formward -- npx -y @formward/mcp       # Codex CLI
+claude mcp add formward-project -- npx -y @formward/mcp@0.1.2 --api https://formward.eu --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
+codex mcp add formward-project -- npx -y @formward/mcp@0.1.2 --api https://formward.eu --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
 ```
 
 ```json
-{ "mcpServers": { "formward": { "command": "npx", "args": ["-y", "@formward/mcp"] } } }
+{ "mcpServers": { "formward-project": { "command": "npx", "args": ["-y", "@formward/mcp@0.1.2", "--api", "https://formward.eu", "--profile", "project", "--workspace-id", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"] } } }
 ```
 
 The key lives for 30 days and can be revoked in the dashboard at any time. Pairing works on every plan, including Free; the forms the agent creates follow your plan's limits like any other form.
@@ -35,7 +35,7 @@ The key lives for 30 days and can be revoked in the dashboard at any time. Pairi
 | `create_form` | Create a form from fields or a template, optionally with a hosted page |
 | `get_form_snippet` | Paste-ready markup for html, react, vue, svelte, astro, nextjs, nuxt, tailwind, shopify or webflow |
 | `get_form_stats` | Submission counts and the time of the latest one, nothing else |
-| `list_webhooks`, `add_webhook` | Webhook destinations (Professional plan and above) |
+| `list_webhooks`, `add_webhook` | Webhook destinations (Professional plan and above). A paired agent key can list them; adding one takes a classic API key or the dashboard. |
 | `send_test_submission` | Posts one test submission to the form endpoint from your machine |
 
 The agent never sees submission content. After a test it checks the count with `get_form_stats`; you read the message in the dashboard.
@@ -51,9 +51,11 @@ formward-mcp status                               paired workspace and key expir
 formward-mcp logout                               forget the stored key
 ```
 
-Environment: `FORMWARD_API_KEY` uses a key directly (CI, or a classic Professional API key) and takes precedence over a paired key, `FORMWARD_API_URL` points at another API origin, `FORMWARD_AGENT_NAME` sets the name the workspace owner sees.
+Use the same `--profile NAME` for pairing, serving, status and logout. `FORMWARD_PROFILE` supplies the profile when the flag is omitted. Pass `--workspace-id ID` to pair, serve or check status for a specific workspace.
 
-A running server re-reads the stored key when the API rejects the current one and while it is unpaired, so pairing again (or for the first time) in another terminal takes effect without a restart.
+`FORMWARD_API_KEY` overrides the default stored key only when neither a profile nor a workspace ID is selected. `FORMWARD_API_URL` sets the API origin. `FORMWARD_AGENT_NAME` sets the name the workspace owner sees.
+
+After a rejected key, a paired server can reload a new key for the same workspace and profile. To switch workspaces, restart the server with the new workspace's setup command.
 
 Credentials are stored in `~/.config/formward/credentials.json` (`%APPDATA%\formward\credentials.json` on Windows), readable by your user only.
 

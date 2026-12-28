@@ -5,6 +5,20 @@ import path from "node:path";
 // formward.eu serves /api/* directly; app.formward.eu answers /api/* with a 301
 // to formward.eu, which would turn every POST into a body-less GET.
 export const DEFAULT_API_URL = "https://formward.eu";
+export const MCP_VERSION = (require("../package.json") as { version: string }).version;
+export const MCP_PACKAGE = `@formward/mcp@${MCP_VERSION}`;
+export const WORKSPACE_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+export function shellApiArgument(api: string): string {
+  return process.platform === "win32" ? JSON.stringify(api) : `'${api.replaceAll("'", "'\\''")}'`;
+}
+
+export function pairingCommand(code: string, api: string, profile?: string, workspaceId?: string): string {
+  const args = ["npx", MCP_PACKAGE, "pair", code, "--api", shellApiArgument(api)];
+  if (profile) args.push("--profile", profile);
+  if (workspaceId && WORKSPACE_UUID.test(workspaceId)) args.push("--workspace-id", workspaceId);
+  return args.join(" ");
+}
 
 /** Where the API lives. Self-hosters and local development override it. */
 export function apiUrl(flag?: string): string {
@@ -15,13 +29,14 @@ export function apiUrl(flag?: string): string {
 export interface StoredCredential {
   apiKey: string;
   workspace: string;
+  workspaceId?: string;
   expiresAt: string;
   pairedAt: string;
 }
 
 type CredentialFile = Record<string, StoredCredential>;
 
-/** One file per user, keyed by API origin, readable by the user only. */
+/** One file per user, keyed by API origin and profile, readable by the user only. */
 export function credentialsPath(): string {
   if (process.env.FORMWARD_CREDENTIALS_FILE) return process.env.FORMWARD_CREDENTIALS_FILE;
   const base =
@@ -56,7 +71,7 @@ async function readStore(file: string): Promise<{ all: CredentialFile; corrupt: 
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       // Only well-formed records count: a malformed entry is neither returned
       // (it would become "Bearer undefined") nor carried over on the next write.
-      const all: CredentialFile = {};
+      const all: CredentialFile = Object.create(null);
       for (const [api, cred] of Object.entries(parsed as Record<string, unknown>)) {
         if (isStoredCredential(cred)) all[api] = cred;
       }
@@ -74,6 +89,7 @@ function isStoredCredential(v: unknown): v is StoredCredential {
   return (
     typeof c.apiKey === "string" && c.apiKey.length > 0 &&
     typeof c.workspace === "string" &&
+    (c.workspaceId === undefined || (typeof c.workspaceId === "string" && c.workspaceId.length > 0)) &&
     typeof c.expiresAt === "string" && Number.isFinite(new Date(c.expiresAt).getTime()) &&
     typeof c.pairedAt === "string"
   );
@@ -90,9 +106,14 @@ async function readForWrite(file: string): Promise<CredentialFile> {
   return all;
 }
 
-export async function loadCredential(api: string): Promise<StoredCredential | null> {
+function credentialKey(api: string, profile?: string): string {
+  return profile ? JSON.stringify([api, profile]) : api;
+}
+
+export async function loadCredential(api: string, profile?: string): Promise<StoredCredential | null> {
   const all = await readAll();
-  return all[api] ?? null;
+  const key = credentialKey(api, profile);
+  return Object.hasOwn(all, key) ? all[key] : null;
 }
 
 /**
@@ -271,34 +292,40 @@ function processAlive(pid: number): boolean {
   }
 }
 
-export async function saveCredential(api: string, cred: StoredCredential): Promise<string> {
+export async function saveCredential(api: string, cred: StoredCredential, profile?: string): Promise<string> {
   const file = credentialsPath();
   await withStoreLockRetrying(file, async (owned) => {
     const all = await readForWrite(file);
-    all[api] = cred;
+    const key = credentialKey(api, profile);
+    const boundWorkspace = all[key]?.workspaceId;
+    if (boundWorkspace && boundWorkspace !== cred.workspaceId) {
+      throw new Error("This profile is already paired with a different workspace. Use a fresh code with a distinct --profile to keep both workspaces, or run `formward-mcp logout` with the same API and profile before changing workspaces.");
+    }
+    all[key] = cred;
     await writeAll(file, all, owned);
   });
   return file;
 }
 
-export async function removeCredential(api: string): Promise<boolean> {
+export async function removeCredential(api: string, profile?: string): Promise<boolean> {
   const file = credentialsPath();
   return withStoreLockRetrying(file, async (owned) => {
     const all = await readForWrite(file);
-    if (!all[api]) return false;
-    delete all[api];
+    const key = credentialKey(api, profile);
+    if (!Object.hasOwn(all, key)) return false;
+    delete all[key];
     await writeAll(file, all, owned);
     return true;
   });
 }
 
 /**
- * The key to use for this API: an explicit environment variable wins (CI, a
- * classic Professional key), otherwise the paired credential on disk.
+ * A profile or workspace pin requires a matching stored credential. An
+ * environment key can override the unpinned default for CI or classic key users.
  */
-export async function resolveApiKey(api: string): Promise<{ apiKey: string; source: "env" | "file"; expiresAt?: string } | null> {
-  if (process.env.FORMWARD_API_KEY) return { apiKey: process.env.FORMWARD_API_KEY, source: "env" };
-  const stored = await loadCredential(api);
-  if (!stored) return null;
-  return { apiKey: stored.apiKey, source: "file", expiresAt: stored.expiresAt };
+export async function resolveApiKey(api: string, profile?: string, expectedWorkspaceId?: string): Promise<{ apiKey: string; source: "env" } | (StoredCredential & { source: "file" }) | null> {
+  if (!profile && !expectedWorkspaceId && process.env.FORMWARD_API_KEY) return { apiKey: process.env.FORMWARD_API_KEY, source: "env" };
+  const stored = await loadCredential(api, profile);
+  if (!stored || (expectedWorkspaceId && stored.workspaceId !== expectedWorkspaceId)) return null;
+  return { ...stored, source: "file" };
 }

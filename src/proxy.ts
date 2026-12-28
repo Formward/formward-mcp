@@ -7,6 +7,7 @@
  */
 
 import tools from "./tools.json";
+import { MCP_VERSION, pairingCommand } from "./config";
 
 export interface JsonRpcMessage {
   jsonrpc?: string;
@@ -21,25 +22,20 @@ export interface ProxyDeps {
   api: string;
   /** null until the user has paired (or set FORMWARD_API_KEY): see handleUnpaired. */
   apiKey: string | null;
+  /** Set by an explicit workspace pin or a stored binding, null for legacy credentials, and otherwise undefined. */
+  workspaceId?: string | null;
   agentName: string;
+  profile?: string;
   fetchImpl?: typeof fetch;
   /**
-   * Re-read the stored key, so a `pair` run in another terminal reaches this
-   * server without a restart (checked on every 401 and while unpaired).
-   * Absent when the key comes from FORMWARD_API_KEY, which takes precedence.
+   * Re-read the selected profile after a 401 or while unpaired.
+   * Absent when FORMWARD_API_KEY overrides the default credential.
    */
-  reloadKey?: () => Promise<string | null>;
+  reloadKey?: () => Promise<{ apiKey: string; workspaceId: string } | null>;
 }
-
-const PKG_VERSION = (require("../package.json") as { version: string }).version;
 
 /** Protocol revisions the backend speaks, newest first (mirrors the server). */
 const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-
-export const UNPAIRED_INSTRUCTIONS =
-  "Formward is not paired on this machine yet, so every tool call answers with these instructions. " +
-  "Ask the workspace owner for a pairing code (Formward dashboard > Connected agents), run " +
-  "`npx @formward/mcp pair <CODE>` in a terminal, then restart this MCP server.";
 
 /** Upper bound for one HTTP round trip, so a stalled connection becomes an error instead of a hung request. */
 export const REQUEST_TIMEOUT_MS = 30_000;
@@ -108,6 +104,17 @@ export function parseLine(line: string): ParsedLine {
   return { kind: "invalid" };
 }
 
+async function reloadBoundKey(deps: ProxyDeps, usedKey: string | null): Promise<boolean> {
+  if (!deps.reloadKey || deps.workspaceId === null) return false;
+  if (usedKey !== null && deps.workspaceId === undefined) return false;
+  const fresh = await deps.reloadKey();
+  if (!fresh?.apiKey || !fresh.workspaceId?.trim() || fresh.apiKey === usedKey) return false;
+  if (deps.workspaceId !== undefined && fresh.workspaceId !== deps.workspaceId) return false;
+  deps.workspaceId = fresh.workspaceId;
+  deps.apiKey = fresh.apiKey;
+  return true;
+}
+
 /** Forward one message to the remote MCP endpoint. Returns null when there is nothing to write (notification). */
 export async function forward(msg: JsonRpcMessage, deps: ProxyDeps, retried = false): Promise<JsonRpcMessage | null> {
   const f = deps.fetchImpl ?? fetch;
@@ -141,14 +148,8 @@ export async function forward(msg: JsonRpcMessage, deps: ProxyDeps, retried = fa
   // A failure is answered even when its body is empty (a proxy's bare 401/502):
   // only a successful empty reply means "notification accepted".
   if (!res.ok) {
-    // A rejected key may have been replaced by a `pair` run since this server
-    // started: retry once with the stored key if it changed.
-    if (res.status === 401 && !retried && deps.reloadKey) {
-      const fresh = await deps.reloadKey();
-      if (fresh && fresh !== usedKey) {
-        deps.apiKey = fresh;
-        return forward(msg, deps, true);
-      }
+    if (res.status === 401 && !retried && await reloadBoundKey(deps, usedKey)) {
+      return forward(msg, deps, true);
     }
     if (isNotification) return null;
     let detail = text || res.statusText || "empty response";
@@ -160,9 +161,14 @@ export async function forward(msg: JsonRpcMessage, deps: ProxyDeps, retried = fa
     }
     // The recovery hint depends on the status, not on whether the body parsed.
     if (res.status === 401) {
-      detail += deps.reloadKey
-        ? " The paired key may have expired or been revoked: run `npx @formward/mcp pair <code>` with a fresh code from the dashboard; this server picks the new key up on its next request."
-        : " FORMWARD_API_KEY is set and takes precedence over a paired key: update or unset it, then restart this server.";
+      const command = pairingCommand("<code>", deps.api, deps.profile, deps.workspaceId ?? undefined);
+      if (deps.workspaceId === null) {
+        detail += ` This legacy credential has no known workspace: run \`${command}\` for the intended workspace, then restart this server.`;
+      } else if (deps.reloadKey) {
+        detail += ` The paired key may have expired or been revoked: run \`${command}\` with a fresh code from the same workspace. This server picks the new key up on its next request.`;
+      } else {
+        detail += " FORMWARD_API_KEY is set and takes precedence over a paired key: update or unset it, then restart this server.";
+      }
     }
     return rpcError(id, `Formward API ${res.status}: ${detail}`);
   }
@@ -319,12 +325,16 @@ function isValidRequest(msg: JsonRpcMessage): boolean {
  * built-in copy of the backend's (kept equal by a test in the monorepo), so
  * nothing here touches the network.
  */
-function handleUnpaired(msg: JsonRpcMessage): JsonRpcMessage | null {
+function handleUnpaired(msg: JsonRpcMessage, deps: ProxyDeps): JsonRpcMessage | null {
   const id = msg.id;
   const method = msg.method ?? "";
   // A notification is defined by the missing id, not by its method name: an
   // id-bearing "notifications/..." request still gets an answer below.
   if (id === undefined) return null;
+  const instructions =
+    "Formward is not paired on this machine yet, so every tool call answers with these instructions. " +
+    "Ask the workspace owner for a pairing code (Formward dashboard > Connected agents), run " +
+    `\`${pairingCommand("<CODE>", deps.api, deps.profile, deps.workspaceId ?? undefined)}\` in a terminal, then restart this MCP server.`;
   switch (method) {
     case "initialize": {
       const asked = typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "";
@@ -334,8 +344,8 @@ function handleUnpaired(msg: JsonRpcMessage): JsonRpcMessage | null {
         result: {
           protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "formward", version: PKG_VERSION },
-          instructions: UNPAIRED_INSTRUCTIONS,
+          serverInfo: { name: "formward", version: MCP_VERSION },
+          instructions,
         },
       };
     }
@@ -344,7 +354,7 @@ function handleUnpaired(msg: JsonRpcMessage): JsonRpcMessage | null {
     case "tools/list":
       return { jsonrpc: "2.0", id, result: { tools: [...tools, TEST_TOOL] } };
     case "tools/call":
-      return toolResult(id, UNPAIRED_INSTRUCTIONS, true);
+      return toolResult(id, instructions, true);
     default:
       return rpcError(id, `Method not found: ${method}`, -32601);
   }
@@ -359,12 +369,8 @@ async function handleOne(msg: JsonRpcMessage, deps: ProxyDeps): Promise<JsonRpcM
     const id = typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null;
     return rpcError(id, "Invalid Request", -32600);
   }
-  if (deps.apiKey === null && deps.reloadKey) {
-    // Pairing may have completed since this server started.
-    const fresh = await deps.reloadKey();
-    if (fresh) deps.apiKey = fresh;
-  }
-  if (deps.apiKey === null) return handleUnpaired(msg);
+  if (deps.apiKey === null) await reloadBoundKey(deps, null);
+  if (deps.apiKey === null) return handleUnpaired(msg, deps);
   if (msg.method === "tools/call" && msg.params?.name === TEST_TOOL.name) {
     const args = (msg.params.arguments ?? {}) as Record<string, unknown>;
     const out = await sendTestSubmission(args, deps);

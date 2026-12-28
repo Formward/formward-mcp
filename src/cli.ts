@@ -1,23 +1,27 @@
 #!/usr/bin/env node
 import readline from "node:readline";
-import { apiUrl, credentialsPath, loadCredential, removeCredential, resolveApiKey } from "./config";
+import { apiUrl, credentialsPath, loadCredential, MCP_PACKAGE, pairingCommand, removeCredential, resolveApiKey, shellApiArgument, WORKSPACE_UUID } from "./config";
 import { defaultAgentName, pair } from "./pair";
-import { handleLine } from "./proxy";
+import { handleLine, type ProxyDeps } from "./proxy";
 
 const HELP = `formward-mcp: Formward as an MCP server for your coding agent.
 
 Usage:
-  formward-mcp pair <CODE> [--name "Agent name"] [--api https://formward.eu]
+  formward-mcp pair <CODE> [--name "Agent name"] [--api https://formward.eu] [--profile NAME] [--workspace-id ID]
       Claim a pairing code from Formward's dashboard (Connected agents), wait for
       the workspace owner to approve, store the resulting key for this user.
+      Generated setup commands pin the verified workspace and API origin.
   formward-mcp                 Serve MCP over stdio (default; what your agent runs).
   formward-mcp status          Show which workspace is paired and when the key expires.
   formward-mcp logout          Forget the stored key for this API.
+  --profile NAME              Select the same profile for pairing, serving, status and logout.
+  --workspace-id ID           Pin pairing, serving and status to this workspace.
 
 Environment:
-  FORMWARD_API_KEY        Use this key instead of the paired one (CI, classic keys).
+  FORMWARD_API_KEY        Override the default credential (CI, classic keys).
   FORMWARD_API_URL        API origin, default https://formward.eu.
   FORMWARD_AGENT_NAME     Name shown to the workspace owner when pairing.
+  FORMWARD_PROFILE        Credential profile to use when --profile is omitted.
 `;
 
 function flag(args: string[], name: string): string | undefined {
@@ -26,33 +30,59 @@ function flag(args: string[], name: string): string | undefined {
   return args[i + 1];
 }
 
-function printSetupHints(): void {
+function selectedProfile(args: string[]): string | undefined {
+  const explicit = flag(args, "--profile");
+  const profile = args.includes("--profile") ? explicit ?? "" : process.env.FORMWARD_PROFILE || undefined;
+  if (profile !== undefined && (profile.startsWith("--") || !/^[a-zA-Z0-9_-]+$/.test(profile))) {
+    throw new Error("A profile name must contain only letters, numbers, hyphens or underscores.");
+  }
+  return profile;
+}
+
+function selectedWorkspaceId(args: string[]): string | undefined {
+  if (!args.includes("--workspace-id")) return undefined;
+  const workspaceId = flag(args, "--workspace-id");
+  if (!workspaceId || !WORKSPACE_UUID.test(workspaceId)) {
+    throw new Error("--workspace-id requires a workspace UUID. Copy the command from the dashboard.");
+  }
+  return workspaceId.toLowerCase();
+}
+
+function printSetupHints(api: string, workspaceId: string, profile?: string): void {
+  const serverName = profile ? `formward-${profile}` : "formward";
+  const extraArgs = [...(profile ? ["--profile", profile] : []), "--workspace-id", workspaceId];
+  const args = ["--api", shellApiArgument(api), ...extraArgs].join(" ");
+  const jsonArgs = ["-y", MCP_PACKAGE, "--api", api, ...extraArgs];
   process.stdout.write(`
 Add Formward to your agent (any one of these):
 
-  Claude Code:   claude mcp add formward -- npx -y @formward/mcp
-  Codex CLI:     codex mcp add formward -- npx -y @formward/mcp
+  Claude Code:   claude mcp add ${serverName} -- npx -y ${MCP_PACKAGE} ${args}
+  Codex CLI:     codex mcp add ${serverName} -- npx -y ${MCP_PACKAGE} ${args}
   Cursor / generic mcp.json:
-    { "mcpServers": { "formward": { "command": "npx", "args": ["-y", "@formward/mcp"] } } }
+    { "mcpServers": { "${serverName}": { "command": "npx", "args": ${JSON.stringify(jsonArgs)} } } }
 
 Then ask the agent to create a form, paste the snippet and send a test submission.
 `);
 }
 
 async function cmdPair(args: string[]): Promise<number> {
-  const code = args.find((a) => !a.startsWith("--") && a !== flag(args, "--name") && a !== flag(args, "--api"));
+  const profile = selectedProfile(args);
+  const expectedWorkspaceId = selectedWorkspaceId(args);
+  const code = args.find((arg, i) => !arg.startsWith("--") && !["--name", "--api", "--profile", "--workspace-id"].includes(args[i - 1]));
   if (!code) {
     process.stderr.write("Missing pairing code. Create one under Dashboard > Connected agents.\n");
     return 2;
   }
   const api = apiUrl(flag(args, "--api"));
   const agentName = flag(args, "--name") ?? defaultAgentName();
-  process.stderr.write(`Claiming code ${code} at ${api} as "${agentName}"...\n`);
+  process.stderr.write(`Claiming pairing code at ${api} as "${agentName}"...\n`);
   let last = "";
   const result = await pair({
     api,
     code,
     agentName,
+    profile,
+    expectedWorkspaceId,
     onStatus: (status) => {
       if (status !== last) {
         last = status;
@@ -65,59 +95,69 @@ async function cmdPair(args: string[]): Promise<number> {
     return 1;
   }
   process.stderr.write(`Paired with workspace "${result.workspace}". Key stored in ${result.file} (expires ${new Date(result.expiresAt).toLocaleDateString()}).\n`);
-  printSetupHints();
+  printSetupHints(api, result.workspaceId, profile);
   return 0;
 }
 
 async function cmdStatus(args: string[]): Promise<number> {
   const api = apiUrl(flag(args, "--api"));
-  if (process.env.FORMWARD_API_KEY) {
+  const profile = selectedProfile(args);
+  const expectedWorkspaceId = selectedWorkspaceId(args);
+  const stored = await resolveApiKey(api, profile, expectedWorkspaceId);
+  if (stored?.source === "env") {
     process.stdout.write(`Using FORMWARD_API_KEY from the environment against ${api}.\n`);
     return 0;
   }
-  const stored = await loadCredential(api);
   if (!stored) {
-    process.stdout.write(`Not paired with ${api}. Run: npx @formward/mcp pair <CODE>\n`);
+    process.stdout.write(`Not paired with ${api}. Run: ${pairingCommand("<CODE>", api, profile, expectedWorkspaceId)}\n`);
     return 1;
   }
   const expired = new Date(stored.expiresAt).getTime() < Date.now();
   process.stdout.write(
-    `Workspace: ${stored.workspace}\nAPI: ${api}\nPaired: ${stored.pairedAt}\nKey expires: ${stored.expiresAt}${expired ? " (expired: pair again)" : ""}\nFile: ${credentialsPath()}\n`,
+    `Workspace: ${stored.workspace}\nProfile: ${profile ?? "(default)"}\nAPI: ${api}\nPaired: ${stored.pairedAt}\nKey expires: ${stored.expiresAt}${expired ? " (expired: pair again)" : ""}\nFile: ${credentialsPath()}\n`,
   );
+  if (!stored.workspaceId) process.stdout.write("Pair again and restart this MCP server to enable automatic renewal.\n");
   return expired ? 1 : 0;
 }
 
 async function cmdLogout(args: string[]): Promise<number> {
   const api = apiUrl(flag(args, "--api"));
-  const removed = await removeCredential(api);
+  const removed = await removeCredential(api, selectedProfile(args));
   process.stdout.write(removed ? `Forgot the key for ${api}. Revoke it in the dashboard too if the machine is shared.\n` : `Nothing stored for ${api}.\n`);
   return 0;
 }
 
 async function cmdServe(args: string[]): Promise<number> {
   const api = apiUrl(flag(args, "--api"));
+  const profile = selectedProfile(args);
+  const expectedWorkspaceId = selectedWorkspaceId(args);
   // Unpaired or expired: keep serving. The MCP client still gets the tool list
   // and every call answers with the pairing instructions (see handleUnpaired).
-  let key = await resolveApiKey(api);
+  const key = await resolveApiKey(api, profile, expectedWorkspaceId);
+  const expired = key?.source === "file" && new Date(key.expiresAt).getTime() < Date.now();
   if (!key) {
     process.stderr.write(
-      `formward-mcp: not paired with ${api}. Ask the workspace owner for a pairing code (Dashboard > Connected agents) and run:\n  npx @formward/mcp pair <CODE>\n`,
+      `formward-mcp: not paired with ${api}. Ask the workspace owner for a pairing code (Dashboard > Connected agents) and run:\n  ${pairingCommand("<CODE>", api, profile, expectedWorkspaceId)}\n`,
     );
-  } else if (key.expiresAt && new Date(key.expiresAt).getTime() < Date.now()) {
+  } else if (expired && key.source === "file") {
     process.stderr.write(`formward-mcp: the paired key expired on ${key.expiresAt}. Pair again with a fresh code.\n`);
-    key = null;
   }
-  // The stored key is re-read on a 401 and while unpaired, so `pair` in another
-  // terminal takes effect without a restart. An environment key is fixed.
   const reloadKey =
     key?.source === "env"
       ? undefined
       : async () => {
-          const stored = await loadCredential(api);
-          if (!stored || (stored.expiresAt && new Date(stored.expiresAt).getTime() < Date.now())) return null;
-          return stored.apiKey;
+          const stored = await loadCredential(api, profile);
+          if (!stored?.workspaceId || new Date(stored.expiresAt).getTime() < Date.now()) return null;
+          return { apiKey: stored.apiKey, workspaceId: stored.workspaceId };
         };
-  const deps = { api, apiKey: key ? key.apiKey : null, agentName: flag(args, "--name") ?? defaultAgentName(), reloadKey };
+  const deps: ProxyDeps = {
+    api,
+    apiKey: expired ? null : key?.apiKey ?? null,
+    workspaceId: expectedWorkspaceId ?? (key?.source === "file" ? key.workspaceId ?? null : undefined),
+    agentName: flag(args, "--name") ?? defaultAgentName(),
+    profile,
+    reloadKey,
+  };
 
   // MCP stdio transport: newline-delimited JSON, one message per line, stdout
   // carries nothing but protocol messages. Replies are written in order.

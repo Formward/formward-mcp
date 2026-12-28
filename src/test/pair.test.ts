@@ -1,5 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { DEFAULT_API_URL, loadCredential, MCP_PACKAGE, removeCredential } from "../config";
 import { pair } from "../pair";
 
 type Call = { url: string; init?: RequestInit };
@@ -17,7 +25,81 @@ function fakeFetch(routes: Record<string, (init: RequestInit | undefined, n: num
 }
 
 const CLAIM = { pairingId: "11111111-2222-4333-8444-555555555555", pollToken: "tok", workspace: "Acme", expiresAt: new Date(Date.now() + 60_000).toISOString(), pollEveryMs: 1000 };
+const WORKSPACE_A = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const WORKSPACE_B = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+const agentIdentity = (workspaceId = WORKSPACE_A) => Response.json({ data: { source: "agent", workspaceId } });
 const noSleep = async () => {};
+
+test("setup hints pin the verified workspace even with a manually named profile", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "formward-pair-hints-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const server = createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    switch (req.url) {
+      case "/api/agent-pairing/claim":
+        res.statusCode = 201;
+        res.end(JSON.stringify(CLAIM));
+        break;
+      case "/api/agent-pairing/status":
+        res.end(JSON.stringify({ status: "approved", apiKey: "fwk_test" }));
+        break;
+      case "/api/v1/me":
+        res.end(JSON.stringify({ data: { source: "agent", workspaceId: WORKSPACE_A } }));
+        break;
+      default:
+        res.writeHead(404).end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const api = `http://127.0.0.1:${address.port}`;
+  const cli = path.join(__dirname, "..", "cli.js");
+  const options = { env: { ...process.env, FORMWARD_API_KEY: "fwk_inherited", FORMWARD_API_URL: api, FORMWARD_PROFILE: "", FORMWARD_CREDENTIALS_FILE: path.join(dir, "credentials.json") }, timeout: 8000, windowsHide: true };
+  const exec = promisify(execFile);
+  const { stdout } = await exec(process.execPath, [
+    cli, "pair", "ABCD-EFGH", "--api", api, "--profile", "client-a",
+  ], options);
+  const quotedApi = process.platform === "win32" ? `"${api}"` : `'${api}'`;
+  const args = `--api ${quotedApi} --profile client-a --workspace-id ${WORKSPACE_A}`;
+  assert.ok(stdout.includes(`claude mcp add formward-client-a -- npx -y ${MCP_PACKAGE} ${args}`));
+  assert.ok(stdout.includes(`codex mcp add formward-client-a -- npx -y ${MCP_PACKAGE} ${args}`));
+  const config = JSON.parse(stdout.split("\n").find((line) => line.trimStart().startsWith('{ "mcpServers"'))!);
+  assert.deepEqual(config.mcpServers["formward-client-a"].args, ["-y", MCP_PACKAGE, "--api", api, "--profile", "client-a", "--workspace-id", WORKSPACE_A]);
+  const named = await exec(process.execPath, [cli, "status", "--api", api, "--profile", "client-a", "--workspace-id", WORKSPACE_A], options);
+  assert.match(named.stdout, /Workspace: Acme\nProfile: client-a\b/);
+  await assert.rejects(exec(process.execPath, [cli, "status", "--api", api, "--profile", "client-a", "--workspace-id", WORKSPACE_B], options), {
+    code: 1,
+    stdout: new RegExp(`Not paired.+--profile client-a --workspace-id ${WORKSPACE_B}`),
+  });
+  const defaultStatus = await exec(process.execPath, [cli, "status", "--api", api], options);
+  assert.match(defaultStatus.stdout, /Using FORMWARD_API_KEY from the environment/);
+  const quotedDefault = process.platform === "win32" ? `"${DEFAULT_API_URL}"` : `'${DEFAULT_API_URL}'`;
+  await assert.rejects(exec(process.execPath, [cli, "status", "--api", DEFAULT_API_URL, "--profile", "client-a", "--workspace-id", WORKSPACE_A], options), {
+    code: 1,
+    stdout: new RegExp(`pair <CODE> --api ${quotedDefault} --profile client-a --workspace-id ${WORKSPACE_A}`),
+  });
+});
+
+test("a code for another workspace cannot bind an empty profile", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "formward-pair-workspace-"));
+  process.env.FORMWARD_CREDENTIALS_FILE = path.join(dir, "credentials.json");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const api = "https://app.test";
+  const f = fakeFetch({
+    [`${api}/api/agent-pairing/claim`]: () => Response.json(CLAIM, { status: 201 }),
+    [`${api}/api/agent-pairing/status`]: () => Response.json({ status: "approved", apiKey: "fwk_test" }),
+    [`${api}/api/v1/me`]: () => agentIdentity(WORKSPACE_B),
+  }, []);
+  const result = await pair({ api, code: "ABCD-EFGH", agentName: "t", profile: WORKSPACE_A, expectedWorkspaceId: WORKSPACE_A, fetchImpl: f, sleep: noSleep });
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.match(result.reason, /belongs to a different workspace/);
+  assert.equal(await loadCredential(api, WORKSPACE_A), null);
+});
 
 test("a permanent status failure stops the poll loop at once", async () => {
   const calls: Call[] = [];
@@ -43,6 +125,7 @@ test("a transient 5xx keeps polling and a later approval still succeeds", async 
       "https://app.test/api/agent-pairing/claim": () => Response.json(CLAIM, { status: 201 }),
       "https://app.test/api/agent-pairing/status": (_init, n) =>
         n === 1 ? new Response("bad gateway", { status: 502 }) : Response.json({ status: "approved", apiKey: "fwk_live_test", keyExpiresAt: new Date(Date.now() + 86_400_000).toISOString() }),
+      "https://app.test/api/v1/me": () => agentIdentity(),
     },
     calls,
   );
@@ -50,7 +133,12 @@ test("a transient 5xx keeps polling and a later approval still succeeds", async 
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.workspace, "Acme");
+  assert.equal(result.workspaceId, WORKSPACE_A);
   assert.equal(calls.filter((c) => c.url.includes("/status")).length, 2);
+  const identityCall = calls.find((c) => c.url.endsWith("/api/v1/me"));
+  assert.ok(identityCall);
+  assert.equal(new Headers(identityCall.init?.headers).get("authorization"), "Bearer fwk_live_test");
+  assert.equal((await loadCredential("https://app.test"))?.workspaceId, WORKSPACE_A);
 });
 
 test("a 200 whose body is not a status object is transient, not a crash", async () => {
@@ -61,6 +149,7 @@ test("a 200 whose body is not a status object is transient, not a crash", async 
       "https://app.test/api/agent-pairing/claim": () => Response.json(CLAIM, { status: 201 }),
       "https://app.test/api/agent-pairing/status": (_init, n) =>
         n === 1 ? Response.json(null) : n === 2 ? Response.json("approved") : Response.json({ status: "approved", apiKey: "fwk_live_test" }),
+      "https://app.test/api/v1/me": () => agentIdentity(),
     },
     calls,
   );
@@ -188,6 +277,7 @@ test("an approved payload with a malformed key is transient and nothing is store
       "https://app.test/api/agent-pairing/claim": () => Response.json(CLAIM, { status: 201 }),
       "https://app.test/api/agent-pairing/status": (_init, n) =>
         n === 1 ? Response.json({ status: "approved", apiKey: {} }) : n === 2 ? Response.json({ status: "surprise" }) : Response.json({ status: "approved", apiKey: "fwk_live_ok" }),
+      "https://app.test/api/v1/me": () => agentIdentity(),
     },
     calls,
   );
@@ -275,6 +365,7 @@ test("an approved payload with an unparseable key expiry is transient; a valid o
       "https://app.test/api/agent-pairing/claim": () => Response.json(CLAIM, { status: 201 }),
       "https://app.test/api/agent-pairing/status": (_init, n) =>
         n === 1 ? Response.json({ status: "approved", apiKey: "fwk_bad", keyExpiresAt: "invalid" }) : Response.json({ status: "approved", apiKey: "fwk_ok", keyExpiresAt: "2030-01-01T00:00:00.000Z" }),
+      "https://app.test/api/v1/me": () => agentIdentity(),
     },
     calls,
   );
@@ -286,4 +377,84 @@ test("an approved payload with an unparseable key expiry is transient; a valid o
   const stored = JSON.parse(fs.readFileSync(process.env.FORMWARD_CREDENTIALS_FILE, "utf8")) as Record<string, { apiKey: string }>;
   assert.equal(stored["https://app.test"].apiKey, "fwk_ok");
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("pairing stores authenticated workspace ids independently by profile on one origin", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "formward-pair-profiles-"));
+  process.env.FORMWARD_CREDENTIALS_FILE = path.join(dir, "credentials.json");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const api = "https://app.test";
+  for (const [profile, workspaceId] of [["client-a", WORKSPACE_A], ["client-b", WORKSPACE_B]]) {
+    const apiKey = `fwk_${profile}`;
+    const f = fakeFetch({
+      [`${api}/api/agent-pairing/claim`]: () => Response.json(CLAIM, { status: 201 }),
+      [`${api}/api/agent-pairing/status`]: () => Response.json({ status: "approved", apiKey }),
+      [`${api}/api/v1/me`]: (init) => new Headers(init?.headers).get("authorization") === `Bearer ${apiKey}`
+        ? agentIdentity(workspaceId)
+        : new Response(null, { status: 401 }),
+    }, []);
+    assert.equal((await pair({ api, code: "ABCD-EFGH", agentName: "t", profile, fetchImpl: f, sleep: noSleep })).ok, true);
+  }
+  assert.equal(await loadCredential(api), null);
+  assert.equal((await loadCredential(api, "client-a"))?.workspaceId, WORKSPACE_A);
+  assert.equal((await loadCredential(api, "client-b"))?.workspaceId, WORKSPACE_B);
+  assert.equal(await removeCredential(api, "client-b"), true);
+  assert.equal(await loadCredential(api, "client-b"), null);
+  assert.equal((await loadCredential(api, "client-a"))?.apiKey, "fwk_client-a");
+});
+
+test("pairing requires an authenticated workspace id and leaves the store empty otherwise", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "formward-pair-no-binding-"));
+  process.env.FORMWARD_CREDENTIALS_FILE = path.join(dir, "credentials.json");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const api = "https://app.test";
+  for (const data of [{ source: "agent", workspaceId: null }, { source: "agent", workspaceId: "not-a-uuid" }, { source: "user", workspaceId: WORKSPACE_A }]) {
+    const f = fakeFetch({
+      [`${api}/api/agent-pairing/claim`]: () => Response.json(CLAIM, { status: 201 }),
+      [`${api}/api/agent-pairing/status`]: () => Response.json({ status: "approved", apiKey: "fwk_test" }),
+      [`${api}/api/v1/me`]: () => Response.json({ data }),
+    }, []);
+    assert.equal((await pair({ api, code: "ABCD-EFGH", agentName: "t", fetchImpl: f, sleep: noSleep })).ok, false);
+    assert.equal(await loadCredential(api), null);
+  }
+});
+
+test("pairing verifies the issued key again after temporary identity failures", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "formward-pair-identity-retry-"));
+  process.env.FORMWARD_CREDENTIALS_FILE = path.join(dir, "credentials.json");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const api = "https://app.test";
+  const calls: Call[] = [];
+  const f = fakeFetch({
+    [`${api}/api/agent-pairing/claim`]: () => Response.json(CLAIM, { status: 201 }),
+    [`${api}/api/agent-pairing/status`]: (_init, n) => Response.json({ status: "approved", ...(n === 1 ? { apiKey: "fwk_test" } : {}) }),
+    [`${api}/api/v1/me`]: (_init, n) => {
+      if (n === 1) return new Response(null, { status: 503 });
+      if (n === 2) throw new DOMException("timed out", "TimeoutError");
+      return agentIdentity();
+    },
+  }, calls);
+  assert.equal((await pair({ api, code: "ABCD-EFGH", agentName: "t", fetchImpl: f, sleep: noSleep })).ok, true);
+  assert.equal(calls.filter((c) => c.url.endsWith("/status")).length, 1);
+  assert.deepEqual(calls.filter((c) => c.url.endsWith("/me")).map((c) => new Headers(c.init?.headers).get("authorization")),
+    ["Bearer fwk_test", "Bearer fwk_test", "Bearer fwk_test"]);
+  assert.equal((await loadCredential(api))?.workspaceId, WORKSPACE_A);
+});
+
+test("pairing stops at permanent identity errors or after exhausting retries", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "formward-pair-identity-failure-"));
+  process.env.FORMWARD_CREDENTIALS_FILE = path.join(dir, "credentials.json");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const api = "https://app.test";
+  for (const [status, expectedAttempts] of [[401, 1], [503, 3]]) {
+    const calls: Call[] = [];
+    const f = fakeFetch({
+      [`${api}/api/agent-pairing/claim`]: () => Response.json(CLAIM, { status: 201 }),
+      [`${api}/api/agent-pairing/status`]: () => Response.json({ status: "approved", apiKey: "fwk_test" }),
+      [`${api}/api/v1/me`]: () => new Response(null, { status }),
+    }, calls);
+    assert.equal((await pair({ api, code: "ABCD-EFGH", agentName: "t", fetchImpl: f, sleep: noSleep })).ok, false);
+    assert.equal(calls.filter((c) => c.url.endsWith("/me")).length, expectedAttempts);
+    assert.equal(await loadCredential(api), null);
+  }
 });
