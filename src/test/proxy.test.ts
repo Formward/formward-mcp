@@ -1,5 +1,14 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { removeCredential, saveCredential } from "../config";
 import { handleLine, TEST_TOOL, type JsonRpcMessage } from "../proxy";
 
 type Call = { url: string; init?: RequestInit };
@@ -15,6 +24,9 @@ function fakeFetch(routes: Record<string, (init?: RequestInit) => Response>, cal
 }
 
 const deps = (fetchImpl: typeof fetch) => ({ api: "https://app.test", apiKey: "fwk_live_x", agentName: "Test agent", fetchImpl });
+const WORKSPACE_A = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const WORKSPACE_B = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+const boundKey = (apiKey: string) => ({ apiKey, workspaceId: WORKSPACE_A });
 
 test("forwards a request, carries the key and appends the local tool to tools/list", async () => {
   const calls: Call[] = [];
@@ -44,7 +56,7 @@ test("an API auth failure becomes a JSON-RPC error that tells the agent to pair 
     { "https://app.test/api/v1/mcp": () => Response.json({ error: { code: "unauthorized", message: "Invalid or revoked API key." } }, { status: 401 }) },
     [],
   );
-  const reply = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "list_forms" } }), { ...deps(f), reloadKey: async () => "fwk_live_x" })) as JsonRpcMessage;
+  const reply = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "list_forms" } }), { ...deps(f), workspaceId: WORKSPACE_A, reloadKey: async () => boundKey("fwk_live_x") })) as JsonRpcMessage;
   assert.equal(reply.id, 7);
   const err = reply.error as { message: string };
   assert.match(err.message, /401/);
@@ -100,7 +112,7 @@ test("a malformed list_forms result becomes a tool error, not an exception", asy
 
 test("a plain-text 401 still carries the pair-again hint", async () => {
   const f = fakeFetch({ "https://app.test/api/v1/mcp": () => new Response("Unauthorized", { status: 401 }) }, []);
-  const reply = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 14, method: "ping" }), { ...deps(f), reloadKey: async () => "fwk_live_x" })) as JsonRpcMessage;
+  const reply = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 14, method: "ping" }), { ...deps(f), workspaceId: WORKSPACE_A, reloadKey: async () => boundKey("fwk_live_x") })) as JsonRpcMessage;
   assert.match((reply.error as { message: string }).message, /401.*pair <code>/);
 });
 
@@ -167,7 +179,7 @@ test("unpaired: a tool call returns the pairing instructions as a tool error, un
   const reply = (await handleLine(line, d)) as JsonRpcMessage;
   const result = reply.result as { isError: boolean; content: { text: string }[] };
   assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /npx @formward\/mcp pair <CODE>/);
+  assert.match(result.content[0].text, /npx @formward\/mcp@[\d.]+ pair <CODE>/);
   const other = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 24, method: "resources/list" }), d)) as JsonRpcMessage;
   assert.equal((other.error as { code: number }).code, -32601);
   assert.equal(calls.length, 0);
@@ -313,7 +325,7 @@ test("a 401 re-reads the stored key and retries once with it", async () => {
     },
     calls,
   );
-  const d = { ...deps(f), reloadKey: async () => "fwk_new" };
+  const d = { ...deps(f), workspaceId: WORKSPACE_A, reloadKey: async () => boundKey("fwk_new") };
   const reply = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 40, method: "ping" }), d)) as JsonRpcMessage;
   assert.deepEqual(reply.result, {});
   assert.equal(calls.length, 2);
@@ -326,7 +338,7 @@ test("a 401 re-reads the stored key and retries once with it", async () => {
 test("a 401 with an unchanged stored key is reported once, with the matching hint", async () => {
   const calls: Call[] = [];
   const f = fakeFetch({ "https://app.test/api/v1/mcp": () => new Response("Unauthorized", { status: 401 }) }, calls);
-  const stored = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "ping" }), { ...deps(f), reloadKey: async () => "fwk_live_x" })) as JsonRpcMessage;
+  const stored = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "ping" }), { ...deps(f), workspaceId: WORKSPACE_A, reloadKey: async () => boundKey("fwk_live_x") })) as JsonRpcMessage;
   assert.equal(calls.length, 1);
   assert.match((stored.error as { message: string }).message, /pair <code>.*next request/);
   const env = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 43, method: "ping" }), deps(f))) as JsonRpcMessage;
@@ -336,16 +348,33 @@ test("a 401 with an unchanged stored key is reported once, with the matching hin
 test("an unpaired server picks up a key stored after it started", async () => {
   const calls: Call[] = [];
   const f = fakeFetch({ "https://app.test/api/v1/mcp": () => Response.json({ jsonrpc: "2.0", id: 44, result: {} }) }, calls);
-  let stored: string | null = null;
+  let stored: ReturnType<typeof boundKey> | null = null;
   const d = { ...deps(f), apiKey: null as string | null, reloadKey: async () => stored };
   const before = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 44, method: "tools/call", params: { name: "list_forms", arguments: {} } }), d)) as JsonRpcMessage;
   assert.equal((before.result as { isError: boolean }).isError, true);
   assert.equal(calls.length, 0);
-  stored = "fwk_live_x";
+  stored = boundKey("fwk_live_x");
   const after = (await handleLine(JSON.stringify({ jsonrpc: "2.0", id: 44, method: "tools/call", params: { name: "list_forms", arguments: {} } }), d)) as JsonRpcMessage;
   assert.deepEqual(after.result, {});
   assert.equal(calls.length, 1);
   assert.equal((calls[0].init?.headers as Record<string, string>).authorization, "Bearer fwk_live_x");
+});
+
+test("a pinned server without an active key only loads a replacement for its workspace", async () => {
+  const calls: Call[] = [];
+  const f = fakeFetch({ "https://app.test/api/v1/mcp": () => Response.json({ jsonrpc: "2.0", id: 45, result: {} }) }, calls);
+  let replacement = { apiKey: "fwk_unknown", workspaceId: "" };
+  const d = { ...deps(f), apiKey: null as string | null, workspaceId: WORKSPACE_A, reloadKey: async () => replacement };
+  const line = JSON.stringify({ jsonrpc: "2.0", id: 45, method: "tools/call", params: { name: "list_forms" } });
+  for (const workspaceId of ["", WORKSPACE_B]) {
+    replacement = { apiKey: "fwk_other", workspaceId };
+    const refused = (await handleLine(line, d)) as JsonRpcMessage;
+    assert.equal((refused.result as { isError: boolean }).isError, true);
+  }
+  assert.equal(calls.length, 0);
+  replacement = boundKey("fwk_a");
+  assert.deepEqual(((await handleLine(line, d)) as JsonRpcMessage).result, {});
+  assert.equal(new Headers(calls[0].init?.headers).get("authorization"), "Bearer fwk_a");
 });
 
 test("every element of a batch sent with a stale key is retried with the fresh one", async () => {
@@ -361,7 +390,7 @@ test("every element of a batch sent with a stale key is retried with the fresh o
     },
     calls,
   );
-  const d = { ...deps(f), reloadKey: async () => "fwk_new" };
+  const d = { ...deps(f), workspaceId: WORKSPACE_A, reloadKey: async () => boundKey("fwk_new") };
   const batch = JSON.stringify([
     { jsonrpc: "2.0", id: 50, method: "ping" },
     { jsonrpc: "2.0", id: 51, method: "ping" },
@@ -370,6 +399,125 @@ test("every element of a batch sent with a stale key is retried with the fresh o
   const replies = (await handleLine(batch, d)) as JsonRpcMessage[];
   assert.deepEqual(replies.map((r) => [r.id, r.error === undefined]), [[50, true], [51, true], [52, true]]);
   assert.equal(calls.length, 6);
+});
+
+function startProfile(t: TestContext, api: string, file: string, profile: string, workspaceId?: string) {
+  const args = ["serve", "--api", api, "--profile", profile, ...(workspaceId ? ["--workspace-id", workspaceId] : [])];
+  const cli = spawn(process.execPath, [path.join(__dirname, "..", "cli.js"), ...args], {
+    env: { ...process.env, FORMWARD_CREDENTIALS_FILE: file, FORMWARD_API_KEY: "fwk_b" },
+  });
+  cli.stderr.resume();
+  const closed = once(cli, "close");
+  const replies = createInterface({ input: cli.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  t.after(async () => {
+    cli.kill();
+    await closed;
+  });
+  let id = 0;
+  return async (method = "ping", params?: JsonRpcMessage["params"]) => {
+    cli.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) + "\n");
+    const line = await replies.next();
+    assert.equal(line.done, false);
+    return JSON.parse(line.value as string) as JsonRpcMessage;
+  };
+}
+
+test("a named unpaired server tells the agent to pair the selected profile", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "formward-proxy-unpaired-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const client = startProfile(t, "http://127.0.0.1:1", path.join(dir, "credentials.json"), "client-a", WORKSPACE_A);
+  const reply = await client("tools/call", { name: "list_forms", arguments: {} });
+  const result = reply.result as { isError: boolean; content: { text: string }[] };
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, new RegExp(`npx @formward/mcp@[\\d.]+ pair <CODE>[^\\n]* --profile client-a --workspace-id ${WORKSPACE_A}`));
+});
+
+test("running profiles renew only for their bound workspace and legacy requires explicit re-pairing", { timeout: 15_000 }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "formward-proxy-profiles-"));
+  const file = path.join(dir, "credentials.json");
+  process.env.FORMWARD_CREDENTIALS_FILE = file;
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const accepted = new Map([["fwk_a", WORKSPACE_A], ["fwk_b", WORKSPACE_B], ["fwk_legacy", WORKSPACE_A]]);
+  const seen: string[] = [];
+  const server = createServer((req, res) => {
+    const key = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
+    seen.push(key);
+    const workspaceId = accepted.get(key);
+    if (req.url !== "/api/v1/mcp" || !workspaceId) {
+      res.writeHead(401).end("Unauthorized");
+      return;
+    }
+    req.setEncoding("utf8");
+    let body = "";
+    req.on("data", (chunk: string) => { body += chunk; });
+    req.on("end", () => {
+      const request = JSON.parse(body) as JsonRpcMessage;
+      res.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { workspaceId } }));
+    });
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const store = (profile: string, apiKey: string, workspaceId?: string) => saveCredential(api, {
+    apiKey, workspace: "Same display name", workspaceId,
+    pairedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  }, profile);
+  const pinned = startProfile(t, api, file, "client-a", WORKSPACE_A);
+  const list = { name: "list_forms", arguments: {} };
+  assert.equal(((await pinned("tools/call", list)).result as { isError: boolean }).isError, true);
+  await store("client-a", "fwk_b", WORKSPACE_B);
+  const pinnedRestart = startProfile(t, api, file, "client-a", WORKSPACE_A);
+  for (const client of [pinned, pinnedRestart]) {
+    const reply = await client("tools/call", list);
+    assert.equal((reply.result as { isError: boolean }).isError, true);
+  }
+  assert.deepEqual(seen, []);
+  await removeCredential(api, "client-a");
+  await store("client-a", "fwk_a", WORKSPACE_A);
+  for (const client of [pinned, pinnedRestart]) assert.deepEqual((await client()).result, { workspaceId: WORKSPACE_A });
+  await store("client-b", "fwk_b", WORKSPACE_B);
+  const clientA = startProfile(t, api, file, "client-a");
+  const clientB = startProfile(t, api, file, "client-b");
+  assert.deepEqual((await clientA()).result, { workspaceId: WORKSPACE_A });
+  assert.deepEqual((await clientB()).result, { workspaceId: WORKSPACE_B });
+
+  accepted.delete("fwk_a");
+  accepted.set("fwk_a_renewed", WORKSPACE_A);
+  await store("client-a", "fwk_a_renewed", WORKSPACE_A);
+  assert.deepEqual((await clientA()).result, { workspaceId: WORKSPACE_A });
+  assert.deepEqual(seen.slice(-2), ["fwk_a", "fwk_a_renewed"]);
+  assert.deepEqual((await clientB()).result, { workspaceId: WORKSPACE_B });
+
+  await assert.rejects(store("client-a", "fwk_b", WORKSPACE_B), /fresh code with a distinct --profile.*logout/);
+  const restarted = startProfile(t, api, file, "client-a");
+  assert.deepEqual((await restarted()).result, { workspaceId: WORKSPACE_A });
+
+  assert.equal(await removeCredential(api, "client-a"), true);
+  await store("client-a", "fwk_b", WORKSPACE_B);
+  const reset = startProfile(t, api, file, "client-a");
+  assert.deepEqual((await reset()).result, { workspaceId: WORKSPACE_B });
+  accepted.delete("fwk_a_renewed");
+  seen.length = 0;
+  assert.ok((await clientA()).error);
+  assert.deepEqual(seen, ["fwk_a_renewed"]);
+
+  await store("legacy", "fwk_legacy");
+  const legacy = startProfile(t, api, file, "legacy");
+  assert.deepEqual((await legacy()).result, { workspaceId: WORKSPACE_A });
+  accepted.delete("fwk_legacy");
+  accepted.set("fwk_rebound", WORKSPACE_A);
+  await store("legacy", "fwk_rebound", WORKSPACE_A);
+  seen.length = 0;
+  const refused = await legacy();
+  assert.match((refused.error as { message: string }).message, /restart/i);
+  assert.deepEqual(seen, ["fwk_legacy"]);
+  const rebound = startProfile(t, api, file, "legacy");
+  assert.deepEqual((await rebound()).result, { workspaceId: WORKSPACE_A });
 });
 
 test("a 200 whose JSON is not a message object is answered with an error, never silence", async () => {

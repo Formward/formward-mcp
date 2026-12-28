@@ -70,7 +70,7 @@
   },
   {
     "name": "add_webhook",
-    "description": "Add a webhook (generic, Slack or Discord) that fires on each submission. Professional plan and above; https URLs to public hosts only.",
+    "description": "Add a webhook (generic, Slack or Discord) that fires on each submission. Classic API keys only: a paired agent key is refused, and the workspace owner adds webhooks in the dashboard. Professional plan and above; https URLs to public hosts only.",
     "inputSchema": {
       "type": "object",
       "properties": {

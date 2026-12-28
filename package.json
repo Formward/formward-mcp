@@ -1,8 +1,8 @@
 {
   "name": "@formward/mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "mcpName": "io.github.Formward/formward-mcp",
-  "description": "MCP server and pairing CLI for Formward: let your coding agent create forms, fetch the snippet and verify a test submission against your Formward workspace.",
+  "description": "EU-hosted form backend (Sweden) for coding agents: create forms hosted in the EU, fetch the embed snippet and verify a test submission. MCP server and pairing CLI for Formward.",
   "license": "MIT",
   "homepage": "https://formward.eu/agents",
   "repository": {
@@ -20,7 +20,17 @@
     "form-backend",
     "claude-code",
     "cursor",
-    "gdpr"
+    "gdpr",
+    "eu",
+    "eu-hosted",
+    "gdpr-form-backend",
+    "dpa",
+    "sweden",
+    "formspree-alternative",
+    "form-submissions",
+    "webhooks",
+    "claude",
+    "codex"
   ],
   "bin": {
     "formward-mcp": "dist/cli.js"

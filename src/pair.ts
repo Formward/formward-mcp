@@ -1,10 +1,12 @@
 import os from "node:os";
-import { saveCredential } from "./config";
+import { saveCredential, WORKSPACE_UUID } from "./config";
 
 export interface PairOptions {
   api: string;
   code: string;
   agentName: string;
+  profile?: string;
+  expectedWorkspaceId?: string;
   /** Called on every poll with the current status, for progress output. */
   onStatus?: (status: string) => void;
   /** Injected for tests. */
@@ -13,7 +15,7 @@ export interface PairOptions {
 }
 
 export type PairResult =
-  | { ok: true; workspace: string; expiresAt: string; file: string }
+  | { ok: true; workspace: string; workspaceId: string; expiresAt: string; file: string }
   | { ok: false; reason: string };
 
 interface ClaimResponse {
@@ -144,14 +146,46 @@ export async function pair(opts: PairOptions): Promise<PairResult> {
     if (status.pollEveryMs) every = clampInterval(status.pollEveryMs);
     opts.onStatus?.(status.status);
     if (status.status === "approved" && status.apiKey) {
+      let workspaceId: string | undefined;
+      // Approval hands out the key once. Allow up to three timed identity requests with it.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) await sleep(1000);
+        try {
+          const res = await f(`${opts.api}/api/v1/me`, {
+            method: "GET",
+            headers: { accept: "application/json", authorization: `Bearer ${status.apiKey}`, "user-agent": "formward-mcp" },
+            redirect: "error",
+            signal: timeout(),
+          });
+          if (!res.ok) {
+            void res.body?.cancel().catch(() => {});
+            if (res.status === 408 || res.status === 429 || res.status >= 500) continue;
+            break;
+          }
+          const identity = ((await res.json()) as { data?: { source?: unknown; workspaceId?: unknown } } | null)?.data;
+          if (identity?.source === "agent" && typeof identity.workspaceId === "string" && WORKSPACE_UUID.test(identity.workspaceId)) {
+            workspaceId = identity.workspaceId.toLowerCase();
+          }
+          break;
+        } catch (error) {
+          if (error instanceof SyntaxError) break;
+        }
+      }
+      if (!workspaceId) {
+        return { ok: false, reason: "Could not verify the paired workspace. Create a new code in the dashboard and try again." };
+      }
+      if (opts.expectedWorkspaceId !== undefined && workspaceId !== opts.expectedWorkspaceId) {
+        return { ok: false, reason: "The pairing code belongs to a different workspace. Create a new code in the selected workspace's dashboard." };
+      }
       const expiresAt = status.keyExpiresAt ?? new Date(Date.now() + 30 * 86400000).toISOString();
       const file = await saveCredential(opts.api, {
         apiKey: status.apiKey,
         workspace: claim.workspace,
+        workspaceId,
         expiresAt,
         pairedAt: new Date().toISOString(),
-      });
-      return { ok: true, workspace: claim.workspace, expiresAt, file };
+      }, opts.profile);
+      return { ok: true, workspace: claim.workspace, workspaceId, expiresAt, file };
     }
     if (status.status === "approved") {
       return { ok: false, reason: "The key for this pairing was already collected. Create a new code in the dashboard." };
