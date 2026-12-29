@@ -10,18 +10,18 @@ Formward as an MCP server for your coding agent. Pair once from the Formward das
 2. Copy the full command from the dashboard. It includes a profile and workspace ID. For example, with a sample code and workspace:
 
 ```sh
-npx -y @formward/mcp@0.1.2 pair ABCD-EFGH --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
+npx -y @formward/mcp@0.1.3 pair ABCD-EFGH --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
 ```
 
 3. Approve the claim in the dashboard. The CLI saves the key and prints setup commands for the paired workspace. Copy the command for your client, keeping the API origin, profile and workspace ID together.
 
 ```sh
-claude mcp add formward-project -- npx -y @formward/mcp@0.1.2 --api https://formward.eu --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
-codex mcp add formward-project -- npx -y @formward/mcp@0.1.2 --api https://formward.eu --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
+claude mcp add formward-project -- npx -y @formward/mcp@0.1.3 --api https://formward.eu --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
+codex mcp add formward-project -- npx -y @formward/mcp@0.1.3 --api https://formward.eu --profile project --workspace-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
 ```
 
 ```json
-{ "mcpServers": { "formward-project": { "command": "npx", "args": ["-y", "@formward/mcp@0.1.2", "--api", "https://formward.eu", "--profile", "project", "--workspace-id", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"] } } }
+{ "mcpServers": { "formward-project": { "command": "npx", "args": ["-y", "@formward/mcp@0.1.3", "--api", "https://formward.eu", "--profile", "project", "--workspace-id", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"] } } }
 ```
 
 The key lives for 30 days and can be revoked in the dashboard at any time. Pairing works on every plan, including Free; the forms the agent creates follow your plan's limits like any other form.

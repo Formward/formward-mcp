@@ -1,6 +1,6 @@
 {
   "name": "@formward/mcp",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "mcpName": "io.github.Formward/formward-mcp",
   "description": "EU-hosted form backend (Sweden) for coding agents: create forms hosted in the EU, fetch the embed snippet and verify a test submission. MCP server and pairing CLI for Formward.",
   "license": "MIT",

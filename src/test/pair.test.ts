@@ -213,12 +213,19 @@ test("a fresh lock held by a live process is respected; one older than 60 s is t
   const dir = fs.mkdtempSync(path.join(process.env.TEMP || process.env.TMPDIR || "/tmp", "formward-store-live-"));
   const file = path.join(dir, "credentials.json");
   process.env.FORMWARD_CREDENTIALS_FILE = file;
-  process.env.FORMWARD_LOCK_TIMEOUT_MS = "300";
   const cred = { apiKey: "fwk_a", workspace: "Acme", expiresAt: "2030-01-01T00:00:00.000Z", pairedAt: "2026-01-01T00:00:00.000Z" };
   // Held by another live process (the parent shell), written just now: alive and recent, so it must be respected until the timeout.
   const foreign = `${process.ppid}:someone-else`;
   fs.writeFileSync(`${file}.lock`, foreign);
-  await assert.rejects(saveCredential("https://a.test", cred), /locked by another formward-mcp process/);
+  // Only the expected timeout needs a short deadline. Let the stale lock recovery use the normal one.
+  const timeout = process.env.FORMWARD_LOCK_TIMEOUT_MS;
+  process.env.FORMWARD_LOCK_TIMEOUT_MS = "300";
+  try {
+    await assert.rejects(saveCredential("https://a.test", cred), /locked by another formward-mcp process/);
+  } finally {
+    if (timeout === undefined) delete process.env.FORMWARD_LOCK_TIMEOUT_MS;
+    else process.env.FORMWARD_LOCK_TIMEOUT_MS = timeout;
+  }
   assert.equal(fs.readFileSync(`${file}.lock`, "utf8"), foreign);
   assert.equal(fs.existsSync(file), false);
   // The same lock a minute old: a crashed holder whose pid was reused, or a wedged one. Taken over.
@@ -227,7 +234,6 @@ test("a fresh lock held by a live process is respected; one older than 60 s is t
   await saveCredential("https://a.test", cred);
   assert.equal((await loadCredential("https://a.test"))?.apiKey, "fwk_a");
   assert.deepEqual(fs.readdirSync(dir), ["credentials.json"]);
-  delete process.env.FORMWARD_LOCK_TIMEOUT_MS;
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

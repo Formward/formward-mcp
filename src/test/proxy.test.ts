@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { removeCredential, saveCredential } from "../config";
+import { MCP_VERSION, removeCredential, saveCredential } from "../config";
 import { handleLine, TEST_TOOL, type JsonRpcMessage } from "../proxy";
 
 type Call = { url: string; init?: RequestInit };
@@ -153,6 +153,16 @@ test("positional (array) params are a valid request and are forwarded", async ()
   assert.deepEqual(reply.result, {});
 });
 
+test("the MCP registry manifest points to this npm release", () => {
+  const manifest = require("../../server.json");
+  const pkg = require("../../package.json");
+  assert.equal(manifest.name, pkg.mcpName);
+  assert.equal(manifest.version, pkg.version);
+  const npm = manifest.packages.find((p: { registryType: string }) => p.registryType === "npm");
+  assert.equal(npm.identifier, pkg.name);
+  assert.equal(npm.version, pkg.version);
+});
+
 test("unpaired: initialize, ping and tools/list are answered locally and nothing is sent", async () => {
   const calls: Call[] = [];
   const d = { ...deps(fakeFetch({}, calls)), apiKey: null };
@@ -160,6 +170,7 @@ test("unpaired: initialize, ping and tools/list are answered locally and nothing
   const result = init.result as { protocolVersion: string; serverInfo: { name: string; version: string }; instructions: string };
   assert.equal(result.protocolVersion, "2025-03-26");
   assert.equal(result.serverInfo.name, "formward");
+  assert.equal(result.serverInfo.version, MCP_VERSION);
   assert.match(result.serverInfo.version, /^\d+\.\d+\.\d+/);
   assert.match(result.instructions, /pair <CODE>/);
   assert.equal(await handleLine(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }), d), null);
